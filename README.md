@@ -2,7 +2,7 @@
 
 ## About
 
-An analytics pipeline that answers a real question: **does weather affect taxi rides in New York?** A full year of real trip data (2024, 41 million trips) is loaded, cleaned, aggregated, and enriched with hourly weather from a public API and with a zone lookup table. The findings, with numbers and charts, are below.
+An analytics pipeline that answers a real question: **does weather affect taxi rides in New York?** A full year of real trip data (2024, 41 million trips) is loaded, cleaned, aggregated, and enriched with hourly weather from a public API and with a zone lookup table. The findings, with numbers and charts, are below. On top of the hourly table, a small machine learning part predicts the number of trips per hour from time and weather, with every model tracked in MLflow.
 
 ## Data sources
 
@@ -48,6 +48,10 @@ It cleans every downloaded month and writes `data/cleaned_trips/`, partitioned b
 | `03_weather_enrichment.py` | Joins Open-Meteo hourly weather, rain and temperature analysis; writes the result tables to `findings/` |
 | `04_zone_enrichment.py` | Broadcast join with zone lookup, top zones, tips by borough |
 | `05_window_functions.py` | Day-over-day change, 7-day rolling average, top-3 busiest hours |
+| `06_train_models.py` | Trains three models that predict trips per hour and logs them to MLflow |
+| `07_predict_champion.py` | Loads the registered `champion` model and predicts three example hours |
+
+`06` and `07` do not need Spark: they read `findings/hourly_summary.csv`, which is in the repository, and run in their own environment - see [Predicting hourly demand with MLflow](#predicting-hourly-demand-with-mlflow).
 
 Charts are saved to `figures/` (the images below) and also shown in matplotlib windows.
 
@@ -214,6 +218,48 @@ Across 2024 - 39.7 million cleaned trips and 8,783 hours with weather - rain cha
 - **Time of day and season are not controlled.** Rainy and dry hours are compared across the whole day and year; comparing them within the same hour of day would separate the weather from the daily rhythm.
 - **One weather point for the whole city.** The weather is a model value for a single grid point in lower Manhattan (40.71 N, 74.01 W).
 - **Daylight-saving hours.** On 10 March the clocks skip 2 a.m., so the weather data has one hour (`2024-03-10 02:00`) with no trips; the join drops it, which is why the script reports 8,783 joined hours out of 8,784. On 3 November the clocks repeat 1 a.m., so the `2024-11-03 01:00` hour holds two real hours of trips (8,478, against 6,500 and 5,173 at the same hour on the neighbouring Sundays) and is matched to a single weather row.
+
+## Predicting hourly demand with MLflow
+
+Can the hour, the day of the week and the weather **predict** how many trips an hour will have? The models train on the hourly table from `03_weather_enrichment.py` (`findings/hourly_summary.csv`, 8,783 rows). That file is in the repository, so this part needs no Spark and no downloads. MLflow tracks and compares the runs.
+
+- **Features:** `hour`, `day_of_week`, `is_weekend`, `temperature`, `precipitation`. **Target:** `trips_amount_hourly`.
+- **Left out:** `revenue_sum` and the other columns are computed from the same trips the model has to predict (`revenue_sum` correlates 0.985 with the trip count), so they would leak the answer.
+- **Split by date:** train on January–September (6,575 hours), test on October–December (2,208 hours). A random `train_test_split` would put December hours into training, and the model would learn from the future.
+
+### Results
+
+Three models: a baseline that always predicts the training mean (`DummyRegressor`), linear regression, and gradient boosting. `mlflow.sklearn.autolog()` logs their parameters and model files; the test scores are logged by hand, because autolog's metrics come from the training data. MAE is how many trips per hour a prediction is off on average.
+
+| Model | Test MAE | Test RMSE |
+|---|---|---|
+| Baseline (mean) | 2,492 | 2,839 |
+| Linear regression | 1,722 | 2,033 |
+| **Gradient boosting** | **832** | **1,137** |
+
+![Test MAE and RMSE of the three runs in MLflow](figures/mlflow_test_metrics.png)
+
+![The three runs in the MLflow runs table](figures/mlflow_runs_table.png)
+
+Gradient boosting cuts the error by **67%** against the baseline, to about 17% of an average test hour (4,846 trips).
+
+### Model registry
+
+The winner is registered as `nyc-taxi-hourly-demand` with the alias `champion`. `07_predict_champion.py` loads it by that alias (`models:/nyc-taxi-hourly-demand@champion`), so a better model later only needs the alias moved, not a code change. For a Friday at 10 °C it predicts 7,939 trips at 18:00 and 739 at 04:00.
+
+### How to run
+
+1. In a separate environment, so MLflow leaves the Spark setup alone (tested with Python 3.12 and MLflow 3.18): `pip install mlflow scikit-learn pandas`
+2. From the repository root, start `mlflow server` and keep it running. Runs go to `mlflow.db` and `mlartifacts/` (both gitignored); the dashboard is at http://127.0.0.1:5000.
+3. `python 06_train_models.py`
+4. In the dashboard: **Models** → the model from the `gradient-boosting` run → **Register model** as `nyc-taxi-hourly-demand`, then in **Model registry** give version 1 the alias `champion`.
+5. `python 07_predict_champion.py`
+
+### Limitations
+
+- One year of data and no holiday feature, so holidays get normal-day predictions.
+- The daylight-saving hour `2024-11-03 01:00` holds two hours of trips and falls in the test set.
+- Linear regression gets the hour as a plain number; one-hot encoding it would give it a fairer chance.
 
 ## Questions
 
