@@ -4,3 +4,8 @@ data/
 
 __pycache__/
 *.pyc
+
+#MLflow
+mlflow.db
+mlartifacts/
+mlruns/
